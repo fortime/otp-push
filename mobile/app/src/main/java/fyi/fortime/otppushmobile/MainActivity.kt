@@ -31,6 +31,7 @@ import kotlinx.coroutines.launch
 
 private const val LOG_TAG = "MainActivity"
 
+@OptIn(kotlin.uuid.ExperimentalUuidApi::class)
 class MainActivity : ComponentActivity() {
     private lateinit var appContext: AppContext
     private var bleStarted = false
@@ -239,11 +240,26 @@ class MainActivity : ComponentActivity() {
                 appContext.bleDevices.clear()
             }
             val bleDeviceAddedReceiver = intentManager.genBleDeviceAddedReceiver { name, address ->
-                appContext.bleDevices.add(Pair(name, address))
+                val connected = appContext.persistentStore.isBleServerMode()
+                appContext.bleDevices.add(Triple(name, address, connected))
             }
             val bleDeviceRemovedReceiver = intentManager.genBleDeviceRemovedReceiver { address ->
                 appContext.bleDevices.removeIf { d ->
                     d.second == address
+                }
+            }
+            val bleDeviceConnectedReceiver = intentManager.genBleDeviceConnectedReceiver { address, connected ->
+                var name = "Unknown"
+                val removed = appContext.bleDevices.removeIf { d ->
+                    if (d.second == address) {
+                        name = d.first
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (removed) {
+                    appContext.bleDevices.add(Triple(name, address, connected))
                 }
             }
 
@@ -252,9 +268,11 @@ class MainActivity : ComponentActivity() {
             compatRegisterReceiver(bleDeviceClearedReceiver.first, bleDeviceClearedReceiver.second)
             compatRegisterReceiver(bleDeviceAddedReceiver.first, bleDeviceAddedReceiver.second)
             compatRegisterReceiver(bleDeviceRemovedReceiver.first, bleDeviceRemovedReceiver.second)
+            compatRegisterReceiver(bleDeviceConnectedReceiver.first, bleDeviceConnectedReceiver.second)
 
             onDispose {
                 Log.i(LOG_TAG, "Unregistering receivers")
+                context.unregisterReceiver(bleDeviceConnectedReceiver.first)
                 context.unregisterReceiver(bleDeviceRemovedReceiver.first)
                 context.unregisterReceiver(bleDeviceAddedReceiver.first)
                 context.unregisterReceiver(bleDeviceClearedReceiver.first)

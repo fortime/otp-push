@@ -18,6 +18,7 @@ import android.bluetooth.BluetoothGattServerCallback
 import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
 import android.bluetooth.le.AdvertiseCallback
 import android.bluetooth.le.AdvertiseData
 import android.bluetooth.le.AdvertiseSettings
@@ -28,13 +29,16 @@ import android.bluetooth.le.ScanSettings
 import android.content.BroadcastReceiver
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.ParcelUuid
 import android.util.Log
 import androidx.annotation.RequiresPermission
+import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import fyi.fortime.otppushmobile.AppContext
 import fyi.fortime.otppushmobile.IntentManager
 import fyi.fortime.otppushmobile.IntentManager.Companion.EXTRA_NAME
@@ -45,25 +49,20 @@ import fyi.fortime.otppushmobile.R
 import fyi.fortime.otppushmobile.data.BleClientConfig
 import fyi.fortime.otppushmobile.data.BleServerConfig
 import fyi.fortime.otppushmobile.util.NotifyClient
-import io.ktor.util.collections.ConcurrentSet
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.internal.notifyAll
 import okhttp3.internal.wait
 import org.json.JSONObject
-import java.nio.ByteBuffer
 import java.time.LocalDateTime
 import java.util.ArrayDeque
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
-import kotlin.time.Duration.Companion.minutes
-import kotlin.time.Duration.Companion.seconds
+import kotlin.uuid.Uuid
 
 private const val LOG_TAG = "BleGattService"
 
@@ -76,24 +75,22 @@ class GattClient(val name: String) {
 class GattServer(val device: BluetoothDevice, val name: String, val gattConn: BluetoothGatt) {
     val reqBuf = ArrayDeque<Byte>()
     var curRequestId: String? = null
+    var connected: Boolean = false
 }
 
-enum class ScanningEvent {
-    FORCE_START, START, EXIT
-}
-
+@kotlin.uuid.ExperimentalUuidApi
 class BleGattService : Service() {
 
     companion object {
+        private const val NOTIFICATION_CHANNEL_ID = "otp_ble_service"
         private const val NOTIFICATION_ID = 9912
         private val CCCD_UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
-        private val INIT_SCAN_INTERVAL = 5.seconds
     }
 
     private val clientDevices = ConcurrentHashMap<String, GattClient>()
     private val serverDevices = ConcurrentHashMap<String, GattServer>()
+    private val newServerDevices = ConcurrentHashMap<String, BluetoothDevice>()
     private val lastConnecteds = ConcurrentHashMap<String, LocalDateTime>()
-    private val newDevices = ConcurrentSet<String>()
     private val job = SupervisorJob()
     private val scope = CoroutineScope(Dispatchers.IO + job)
 
@@ -108,8 +105,6 @@ class BleGattService : Service() {
     private var serverMode: Boolean = true
     private var scanningLock = object {}
     private var scanning: Boolean = false
-    private var scanningVersion: Int = 0
-    private var scanningEventChannel: Channel<ScanningEvent>? = null
     private var bluetoothGattServer: BluetoothGattServer? = null
     private var advertiseCallback: AdvertiseCallback? = null
     private var scanCallback: ScanCallback? = null
@@ -150,7 +145,6 @@ class BleGattService : Service() {
         setupReceivers()
         startForegroundService()
 
-        adapter = bluetoothManager.adapter ?: return
         start()
     }
 
@@ -165,108 +159,13 @@ class BleGattService : Service() {
         Log.i(LOG_TAG, "Starting service")
         if (!started) {
             started = true
+            adapter = bluetoothManager.adapter ?: return
             if (serverMode) {
                 setupGattServer()
             } else {
                 scope.launch {
-                    runScanningMonitor()
+                    scanAndConnectServers()
                 }
-            }
-        }
-    }
-
-    @RequiresPermission(
-        allOf = [
-            Manifest.permission.BLUETOOTH_CONNECT,
-            Manifest.permission.BLUETOOTH_SCAN,
-        ]
-    )
-    suspend fun runScanningMonitor() {
-        val channel = Channel<ScanningEvent>(Channel.UNLIMITED)
-        scanningEventChannel = channel
-        scanningVersion += 1
-        val curScanningVersion = scanningVersion
-        // attempt to scan devices if there is no connected device
-        var interval = INIT_SCAN_INTERVAL
-        var event: ScanningEvent? = null
-        while (started && curScanningVersion == scanningVersion) {
-            Log.d(LOG_TAG, "New scanning event: $event")
-            if (!scanning &&
-                ((serverDevices.isEmpty() && event == null)
-                        || event == ScanningEvent.FORCE_START
-                        || event == ScanningEvent.START)
-            ) {
-                if (event == ScanningEvent.FORCE_START) {
-                    newDevices.clear()
-                    sendBroadcast(intentManager.genBleDeviceClearedBroadcastIntent())
-                }
-                startScanning()
-                // Stop scanning in timeout
-                delay(bleClientConfig.scanningTimeout)
-                stopScanning()
-
-                // Remove devices not in newDevices
-                val unfoundDevices = mutableListOf<String>()
-                for (address in serverDevices.keys()) {
-                    if (!newDevices.contains(address)) {
-                        unfoundDevices.add(address)
-                    }
-                }
-                for (address in unfoundDevices) {
-                    removeServer(address, true)
-                }
-
-                if (serverDevices.isEmpty()) {
-                    interval *= 2
-                    if (interval > 10.minutes) {
-                        interval = 10.minutes
-                    }
-                    Log.i(LOG_TAG, "No server devices found, scan in $interval")
-                } else {
-                    interval = INIT_SCAN_INTERVAL
-                }
-            } else if (!scanning) {
-                // check if any devices is disconnected
-                val disconnectedDevices = mutableListOf<String>()
-                for ((address, gattServer) in serverDevices) {
-                    if (bluetoothManager.getConnectionState(
-                            gattServer.device,
-                            BluetoothProfile.GATT_SERVER
-                        ) != BluetoothProfile.STATE_CONNECTED
-                    ) {
-                        disconnectedDevices.add(address)
-                    }
-                }
-                for (address in disconnectedDevices) {
-                    removeServer(address, true)
-                }
-            }
-            event = withTimeoutOrNull(interval) {
-                channel.receive()
-            }
-            if (event != null) {
-                // drain all events and use the last one
-                while (true) {
-                    val result = channel.tryReceive()
-                    when {
-                        result.isSuccess -> {
-                            event = result.getOrNull()
-                        }
-
-                        result.isClosed -> {
-                            val cause = result.exceptionOrNull()
-                            Log.e(LOG_TAG, "Channel closed with cause: $cause")
-                            return
-                        }
-
-                        result.isFailure -> {
-                            break
-                        }
-                    }
-                }
-            }
-            if (event != null && event == ScanningEvent.EXIT) {
-                break
             }
         }
     }
@@ -304,9 +203,6 @@ class BleGattService : Service() {
                 bluetoothGattServer?.close()
             } else {
                 stopScanning()
-                scope.launch {
-                    scanningEventChannel?.send(ScanningEvent.EXIT)
-                }
                 serverDevices.forEach { (_, s) ->
                     s.gattConn.close()
                 }
@@ -338,7 +234,7 @@ class BleGattService : Service() {
         val (tmpBleScanningToggleReceiver, bleScanningToggleReceiverFilter) = intentManager.genBleScanningToggleReceiver { toggle ->
             if (toggle) {
                 scope.launch {
-                    scanningEventChannel?.send(ScanningEvent.START)
+                    scanAndConnectServers()
                 }
             } else {
                 stopScanning()
@@ -369,6 +265,14 @@ class BleGattService : Service() {
                         intentManager.genBleDeviceAddedBroadcastIntent(
                             gattServer.name,
                             address
+                        )
+                    )
+                }
+                for ((address, gattServer) in serverDevices) {
+                    sendBroadcast(
+                        intentManager.genBleDeviceConnectedBroadcastIntent(
+                            address,
+                            gattServer.connected
                         )
                     )
                 }
@@ -437,12 +341,11 @@ class BleGattService : Service() {
     }
 
     private fun startForegroundService() {
-        val channelId = "otp_ble_service"
         val notificationManager =
             getSystemService(NOTIFICATION_SERVICE) as NotificationManager
 
         val channel = NotificationChannel(
-            channelId,
+            NOTIFICATION_CHANNEL_ID,
             "OTP BLE Service",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
@@ -450,18 +353,9 @@ class BleGattService : Service() {
         }
         notificationManager.createNotificationChannel(channel)
 
-        val notification: Notification = NotificationCompat.Builder(this, channelId)
-            .setContentTitle("OTP BLE Service")
-            .setContentText("Waiting OTP BLE Requests")
-            .setSmallIcon(R.drawable.ic_notification)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .setDefaults(NotificationCompat.DEFAULT_ALL)
-            .setAutoCancel(true)
-            .build()
-
         startForeground(
             NOTIFICATION_ID,
-            notification,
+            genForegroundNotification(),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
         )
     }
@@ -489,6 +383,7 @@ class BleGattService : Service() {
                     clientDevices.putIfAbsent(address, GattClient(name))
                     Log.d(LOG_TAG, "Add client device[$name/$address]")
                     sendBroadcast(intentManager.genBleDeviceAddedBroadcastIntent(name, address))
+                    updateForegroundNotification()
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     removeClient(address)
                 }
@@ -749,6 +644,10 @@ class BleGattService : Service() {
                     val device = result.device
                     val address = device.address ?: return
 
+                    if (newServerDevices.containsKey(address)) {
+                        return
+                    }
+
                     if (serverDevices.containsKey(address)) {
                         Log.d(LOG_TAG, "Already connected to device: $address, skipping")
                         return
@@ -770,7 +669,7 @@ class BleGattService : Service() {
                         "Found GATT server: address=$address, name=${device.name}, rssi=${result.rssi}",
                     )
 
-                    connectServer(device)
+                    newServerDevices[address] = device
                 }
 
                 override fun onScanFailed(errorCode: Int) {
@@ -807,9 +706,36 @@ class BleGattService : Service() {
         }
     }
 
+    @RequiresPermission(
+        allOf = [
+            Manifest.permission.BLUETOOTH_CONNECT,
+            Manifest.permission.BLUETOOTH_SCAN,
+        ]
+    )
+    suspend fun scanAndConnectServers() {
+        startScanning()
+        // Stop scanning in timeout
+        delay(bleClientConfig.scanningTimeout)
+        stopScanning()
+        synchronized(scanningLock) {
+            if (!scanning) {
+                val newDevices = newServerDevices.toList()
+                newServerDevices.clear()
+
+                for ((_, device) in newDevices) {
+                    connectServer(device)
+                }
+            }
+        }
+    }
+
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    @Synchronized
     private fun connectServer(device: BluetoothDevice) {
         val address = device.address ?: return
+        if (serverDevices[address] != null) {
+            return
+        }
 
         val gattClientCallback = object : BluetoothGattCallback() {
             @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
@@ -823,12 +749,6 @@ class BleGattService : Service() {
                     "Connection state changed: status=$status, newState=$newState",
                 )
 
-                if (status != BluetoothGatt.GATT_SUCCESS) {
-                    Log.e(LOG_TAG, "GATT connection failed: $status")
-                    removeServer(address, false)
-                    return
-                }
-
                 when (newState) {
                     BluetoothProfile.STATE_CONNECTED -> {
                         Log.d(LOG_TAG, "Connected to $address")
@@ -836,17 +756,23 @@ class BleGattService : Service() {
                         // GATT operations must be performed asynchronously.
                         if (!gatt.discoverServices()) {
                             Log.e(LOG_TAG, "discoverServices() failed to start")
+                            removeServer(address, false)
                         }
                     }
 
                     BluetoothProfile.STATE_DISCONNECTED -> {
                         Log.d(LOG_TAG, "Disconnected from $address")
-                        removeServer(address, true)
-                        if (serverDevices.isEmpty()) {
-                            // signal to startScanning
-                            scope.launch {
-                                scanningEventChannel?.send(ScanningEvent.FORCE_START)
-                            }
+                        val gattServer = serverDevices[address] ?: return
+                        synchronized(gattServer) {
+                            Log.d(LOG_TAG, "update connected of ${gattServer.device.name}")
+                            gattServer.connected = false
+                            sendBroadcast(
+                                intentManager.genBleDeviceConnectedBroadcastIntent(
+                                    address,
+                                    false
+                                )
+                            )
+                            updateForegroundNotification()
                         }
                     }
                 }
@@ -865,44 +791,49 @@ class BleGattService : Service() {
                     return
                 }
 
-                val service = gatt.getService(bleClientConfig.serviceUuid)
-
-                if (service == null) {
+                val service = gatt.getService(bleClientConfig.serviceUuid) ?: run {
                     Log.e(LOG_TAG, "Service ${bleClientConfig.serviceUuid} was not found")
+                    removeServer(address, false)
                     return
                 }
 
                 Log.d(LOG_TAG, "Found service ${bleClientConfig.serviceUuid}")
 
                 val request = service.getCharacteristic(bleClientConfig.requestCharUuid) ?: run {
-
                     Log.w(LOG_TAG, "No request char found")
-                    return@onServicesDiscovered
+                    removeServer(address, false)
+                    return
                 }
                 service.getCharacteristic(bleClientConfig.responseCharUuid) ?: run {
                     Log.w(LOG_TAG, "No response char found")
-                    return@onServicesDiscovered
+                    removeServer(address, false)
+                    return
                 }
 
                 // Enable notification
                 val descriptor = request.getDescriptor(CCCD_UUID) ?: run {
                     Log.w(LOG_TAG, "No notification descriptor for request char")
-                    return@onServicesDiscovered
+                    removeServer(address, false)
+                    return
                 }
 
                 gatt.setCharacteristicNotification(request, true)
 
-                // turn it off then turn on
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                // Disable then enable
+                val res = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     gatt.writeDescriptor(
                         descriptor,
                         BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE,
-                    )
+                    ) == BluetoothStatusCodes.SUCCESS
                 } else {
                     @Suppress("DEPRECATION")
                     descriptor.value = BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
                     @Suppress("DEPRECATION")
                     gatt.writeDescriptor(descriptor)
+                }
+                if (!res) {
+                    Log.w(LOG_TAG, "Unable to write notification descriptor")
+                    removeServer(address, false)
                 }
             }
 
@@ -917,7 +848,12 @@ class BleGattService : Service() {
                 status: Int,
             ) {
                 @Suppress("DEPRECATION")
-                onCharacteristicRead(gatt, characteristic, characteristic.value ?: ByteArray(0), status)
+                onCharacteristicRead(
+                    gatt,
+                    characteristic,
+                    characteristic.value ?: ByteArray(0),
+                    status
+                )
             }
 
             @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
@@ -957,7 +893,12 @@ class BleGattService : Service() {
                                 ((reqBuf.elementAt(1).toInt() and 0xFF) shl 16) or
                                 ((reqBuf.elementAt(2).toInt() and 0xFF) shl 8) or
                                 (reqBuf.elementAt(3).toInt() and 0xFF)
-                        if (reqBuf.size >= 4 + len) {
+                        if (len == 0) {
+                            repeat(4) {
+                                reqBuf.removeFirst()
+                            }
+                            Log.e(LOG_TAG, "Unable to read request")
+                        } else if (reqBuf.size >= 4 + len) {
                             repeat(4) {
                                 reqBuf.removeFirst()
                             }
@@ -1008,12 +949,15 @@ class BleGattService : Service() {
                 }
                 synchronized(gattServer) {
                     try {
-                        gattServer.curRequestId = uuidFromBytes(value).toString()
+                        val requestId = Uuid.fromByteArray(value)
                         Log.i(
                             LOG_TAG,
-                            "Starting to read request[${gattServer.curRequestId}] from: ${device.name}"
+                            "Starting to read request[${requestId}] from: ${device.name}"
                         )
-                        gattServer.gattConn.readCharacteristic(characteristic)
+                        if (requestId != Uuid.NIL) {
+                            gattServer.curRequestId = requestId.toString()
+                            gattServer.gattConn.readCharacteristic(characteristic)
+                        }
                     } catch (e: Exception) {
                         Log.e(LOG_TAG, "Failed to parse request id: ", e)
                         gattServer.curRequestId = null
@@ -1069,10 +1013,43 @@ class BleGattService : Service() {
                             }
                         }
                     }
+                } else if (descriptor.characteristic.uuid == bleClientConfig.requestCharUuid && descriptor.uuid == bleClientConfig.readyDescriptorUuid) {
+                    val gattServer = serverDevices[address] ?: run {
+                        Log.w(LOG_TAG, "Not connected device: ${device.name}")
+                        return
+                    }
+                    synchronized(gattServer) {
+                        try {
+                            val requestId = Uuid.fromByteArray(value)
+                            Log.i(
+                                LOG_TAG,
+                                "Starting to read request[${requestId}] from: ${device.name}"
+                            )
+                            gattServer.connected = true
+                            if (requestId != Uuid.NIL) {
+                                gattServer.curRequestId = requestId.toString()
+                                gattServer.gattConn.readCharacteristic(descriptor.characteristic)
+                            }
+                            sendBroadcast(
+                                intentManager.genBleDeviceConnectedBroadcastIntent(
+                                    address,
+                                    true
+                                )
+                            )
+                            updateForegroundNotification()
+                        } catch (e: Exception) {
+                            Log.e(LOG_TAG, "Failed to parse request id: $e")
+                        }
+                    }
                 }
             }
 
-            @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+            @RequiresPermission(
+                allOf = [
+                    Manifest.permission.BLUETOOTH_CONNECT,
+                    Manifest.permission.BLUETOOTH_SCAN,
+                ]
+            )
             override fun onDescriptorWrite(
                 gatt: BluetoothGatt,
                 descriptor: BluetoothGattDescriptor,
@@ -1082,6 +1059,14 @@ class BleGattService : Service() {
                     LOG_TAG,
                     "Descriptor write: char=${descriptor.characteristic.uuid}, uuid=${descriptor.uuid}, status=$status",
                 )
+                // On OnePlus 8T, the write after reconnection won't succeed, remove the device and connect again
+                if (status != BluetoothStatusCodes.SUCCESS) {
+                    removeServer(address, true)
+                    scope.launch {
+                        scanAndConnectServers()
+                    }
+                    return
+                }
                 gatt.readDescriptor(descriptor)
             }
         }
@@ -1089,19 +1074,20 @@ class BleGattService : Service() {
         val gattConn = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN) {
             val settings =
                 BluetoothGattConnectionSettings.Builder().setTransport(BluetoothDevice.TRANSPORT_LE)
-                    .setAutoConnectEnabled(false).build()
-            device.connectGatt(settings, Executors.newSingleThreadExecutor(), gattClientCallback) ?: run {
-                Log.e(LOG_TAG, "Unable to create gatt connection to the servers")
-                return
-            }
+                    .setAutoConnectEnabled(true).build()
+            device.connectGatt(settings, Executors.newSingleThreadExecutor(), gattClientCallback)
+                ?: run {
+                    Log.e(LOG_TAG, "Unable to create gatt connection to the servers")
+                    return
+                }
         } else {
             @Suppress("DEPRECATION")
-            device.connectGatt(this, false, gattClientCallback, BluetoothDevice.TRANSPORT_LE)
+            device.connectGatt(this, true, gattClientCallback, BluetoothDevice.TRANSPORT_LE)
         }
         val name = device.name ?: "Unknown"
         serverDevices[address] = GattServer(device, name, gattConn)
-        newDevices.add(address)
         sendBroadcast(intentManager.genBleDeviceAddedBroadcastIntent(name, address))
+        updateForegroundNotification()
     }
 
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
@@ -1112,6 +1098,44 @@ class BleGattService : Service() {
             lastConnecteds.remove(address)
         }
         sendBroadcast(intentManager.genBleDeviceRemovedBroadcastIntent(address))
+        updateForegroundNotification()
+    }
+
+    private fun updateForegroundNotification() {
+        if (ActivityCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            Log.w(LOG_TAG, "No permission to update notification")
+            return
+        }
+        NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, genForegroundNotification())
+    }
+
+    private fun genForegroundNotification(): Notification {
+        val contentText = if (serverMode) {
+            val clientSize = clientDevices.size
+            "Waiting OTP BLE Requests, $clientSize clients"
+        } else {
+            var serverSize = 0
+            var connected = 0
+            for ((_, gattServer) in serverDevices) {
+                serverSize += 1
+                if (gattServer.connected) {
+                    connected += 1
+                }
+            }
+            "Waiting OTP BLE Requests, $serverSize servers, $connected connected"
+        }
+        return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
+            .setContentTitle("OTP BLE Service")
+            .setContentText(contentText)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setAutoCancel(true)
+            .build()
     }
 
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
@@ -1119,6 +1143,7 @@ class BleGattService : Service() {
         Log.d(LOG_TAG, "Remove client device[$address]")
         clientDevices.remove(address)
         sendBroadcast(intentManager.genBleDeviceRemovedBroadcastIntent(address))
+        updateForegroundNotification()
     }
 
     private fun handleIncomingBleRequest(
@@ -1287,12 +1312,4 @@ class BleGattService : Service() {
             Log.e(LOG_TAG, "Failed to construct/send BLE Response[$requestId]: ", e)
         }
     }
-}
-
-private fun uuidFromBytes(bytes: ByteArray): UUID {
-    require(bytes.size == 16) { "Packed UUID missing bytes" }
-    val buffer = ByteBuffer.wrap(bytes)
-    val mostSignificantBits = buffer.long
-    val leastSignificantBits = buffer.long
-    return UUID(mostSignificantBits, leastSignificantBits)
 }

@@ -21,7 +21,7 @@ class AppContext(val context: Context) {
     val apiClient = ApiClient(context) { clearLogin() }
     val persistentStore = PersistentStore(context)
     val history = History()
-    val bleDevices = mutableStateListOf<Pair<String, String>>()
+    val bleDevices = mutableStateListOf<Triple<String, String, Boolean>>()
     var loggedIn by mutableStateOf(persistentStore.getToken() != null)
     var bleEnabled by mutableStateOf(persistentStore.isBleEnabled())
     var bleScanning by mutableStateOf(false)

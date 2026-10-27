@@ -64,6 +64,7 @@ fun BluetoothClientDevicesScreen(
         ) {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
+                reverseLayout = true,
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {

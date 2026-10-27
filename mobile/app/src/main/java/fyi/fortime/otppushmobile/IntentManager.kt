@@ -20,10 +20,12 @@ class IntentManager(val context: Context) {
         const val ACTION_BLE_DEVICE_CLEARED = "${BuildConfig.APPLICATION_ID}.BLE_DEVICE_CLEARED"
         const val ACTION_BLE_DEVICE_ADDED = "${BuildConfig.APPLICATION_ID}.BLE_DEVICE_ADDED"
         const val ACTION_BLE_DEVICE_REMOVED = "${BuildConfig.APPLICATION_ID}.BLE_DEVICE_REMOVED"
+        const val ACTION_BLE_DEVICE_CONNECTED = "${BuildConfig.APPLICATION_ID}.BLE_DEVICE_CONNECTED"
         const val ACTION_BLE_REMOVE_DEVICE = "${BuildConfig.APPLICATION_ID}.BLE_REMOVE_DEVICE"
         const val ACTION_BLE_FETCH_DEVICES = "${BuildConfig.APPLICATION_ID}.BLE_FETCH_DEVICES"
         const val EXTRA_DEVICE_ADDRESS = "dev_addr"
         const val EXTRA_DEVICE_NAME = "dev_name"
+        const val EXTRA_DEVICE_CONNECTED = "dev_connected"
         const val EXTRA_REQUEST_ID = "request_id"
         const val EXTRA_NAME = "name"
         const val EXTRA_SERVICE_IDENTIFIER = "service_identifier"
@@ -110,6 +112,15 @@ class IntentManager(val context: Context) {
         return Intent(ACTION_BLE_DEVICE_REMOVED).apply {
             `package` = context.packageName
             putExtra(EXTRA_DEVICE_ADDRESS, address)
+        }
+    }
+
+    fun genBleDeviceConnectedBroadcastIntent(address: String, connected: Boolean): Intent {
+        // for `sendBroadcast`
+        return Intent(ACTION_BLE_DEVICE_CONNECTED).apply {
+            `package` = context.packageName
+            putExtra(EXTRA_DEVICE_ADDRESS, address)
+            putExtra(EXTRA_DEVICE_CONNECTED, connected)
         }
     }
 
@@ -259,6 +270,18 @@ class IntentManager(val context: Context) {
                 }
             }
         }, IntentFilter(ACTION_BLE_DEVICE_REMOVED))
+    }
+
+    fun genBleDeviceConnectedReceiver(receiver: (String, Boolean) -> Unit): Pair<BroadcastReceiver, IntentFilter> {
+        return Pair(object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (intent.action == ACTION_BLE_DEVICE_CONNECTED) {
+                    val address = intent.getStringExtra(EXTRA_DEVICE_ADDRESS) ?: return
+                    val connected = intent.getBooleanExtra(EXTRA_DEVICE_CONNECTED, false)
+                    receiver(address, connected)
+                }
+            }
+        }, IntentFilter(ACTION_BLE_DEVICE_CONNECTED))
     }
 
     fun genBleRemoveDeviceReceiver(receiver: (String) -> Unit): Pair<BroadcastReceiver, IntentFilter> {

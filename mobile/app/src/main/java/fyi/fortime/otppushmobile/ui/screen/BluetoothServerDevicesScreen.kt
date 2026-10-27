@@ -67,11 +67,16 @@ fun BluetoothServerDevicesScreen(
         ) {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
+                reverseLayout = true,
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(appContext.bleDevices) { item ->
-                    val name = item.first
+                    val name = if (item.third) {
+                        "${item.first} ☑"
+                    } else {
+                        "${item.first} ⌧"
+                    }
                     val address = item.second
                     Card(
                         modifier = Modifier.fillMaxWidth(),
