@@ -7,8 +7,8 @@ use bluer::gatt::local::{
 };
 use bluer::gatt::remote::Service as RemoteService;
 use bluer::{
-    Adapter, AdapterEvent, AdapterProperty, Address, Device, DiscoveryFilter, DiscoveryTransport,
-    Error as BluerError, Session, SessionEvent,
+    Adapter, AdapterEvent, AdapterProperty, Address, Device, Error as BluerError, Session,
+    SessionEvent,
 };
 use chrono::Utc;
 use futures::{FutureExt as _, StreamExt};
@@ -197,7 +197,40 @@ impl BleClientManager {
         Ok(manager)
     }
 
-    pub async fn discover_device(&mut self) -> Result<Option<Device>, AppBleError> {
+    async fn last_device_if_available(&mut self) -> Result<Option<Device>, AppBleError> {
+        if let Some((last_device, name)) = &self.last_device {
+            tracing::debug!("Trying connect to last device");
+            // check rssi
+            let rssi = last_device.rssi().await?;
+            if rssi.is_none() {
+                // the last device is out of range
+                self.last_device.take();
+                return Ok(None);
+            }
+            connect_device(last_device, name).await;
+            return Ok(Some(last_device.clone()));
+        }
+        Ok(None)
+    }
+
+    async fn discover_device(&mut self) -> Result<Option<Device>, AppBleError> {
+        let begin = Instant::now();
+
+        tokio::select! {
+            _ = time::sleep(self.scan_timeout) => {
+                tracing::warn!("Scan timeout reached, failed to test the last device...");
+                return Ok(None);
+            }
+            device = self.last_device_if_available() => match device {
+                Ok(None) => {},
+                Ok(device) => return Ok(device),
+                Err(e) => {
+                    tracing::warn!("Failed to connect to the last device: {e:?}");
+                }
+            }
+        }
+
+        tracing::debug!("Starting scanning new devices");
         let session = Session::new().await?;
         let adapter = session.default_adapter().await?;
         if !adapter.is_powered().await? {
@@ -205,17 +238,18 @@ impl BleClientManager {
             return Ok(None);
         }
 
+        // NOTE not set this it will cause bluetoothd 5.87 crash
         // filter by gatt service uuid
-        adapter
-            .set_discovery_filter(DiscoveryFilter {
-                uuids: [self.config.gatt_service_uuid].into(),
-                transport: DiscoveryTransport::Le,
-                ..Default::default()
-            })
-            .await?;
-        let mut discovery = adapter.discover_devices().await?;
+        //adapter
+        //    .set_discovery_filter(DiscoveryFilter {
+        //        uuids: [self.config.gatt_service_uuid].into(),
+        //        transport: DiscoveryTransport::Le,
+        //        ..Default::default()
+        //    })
+        //    .await?;
+        let mut discovery = adapter.discover_devices_with_changes().await?;
 
-        let timeout_fut = time::sleep(self.scan_timeout);
+        let timeout_fut = time::sleep(self.scan_timeout - begin.elapsed());
         tokio::pin!(timeout_fut);
         loop {
             tokio::select! {
@@ -236,21 +270,19 @@ impl BleClientManager {
                                     },
                                 };
                                 let name = device.alias().await.unwrap_or_else(|_| "Unknown".to_string());
-                                tracing::info!("Found whitelisted device: {name}/{addr}");
-                                let connect_res: Result<(), BluerError> = async {
-                                    if !device.is_connected().await? {
-                                        device.connect().await?;
-                                    }
-                                    Ok(())
-                                }.await;
-                                if let Err(e) = connect_res {
-                                    tracing::error!("Failed to connect to device[{name}]: {e:?}");
+                                // Known device is returned, but rssi is None if it is not in range
+                                let rssi = device.rssi().await;
+                                let paired = device.is_paired().await;
+                                tracing::info!("Found whitelisted device: {name}/{addr}/{rssi:?}/{paired:?}");
+                                if rssi.unwrap_or(None).is_none() || !paired.unwrap_or(false) {
                                     continue;
                                 }
+                                connect_device(&device, &name).await;
                                 // DiscoveryFilter doesn't guarantee the result. We check again
                                 match find_service(&device, &self.config.gatt_service_uuid).await {
                                     Ok(Some(_)) => {
                                         tracing::info!("Found device with service supported: {name}");
+                                        self.last_device = Some((device.clone(), name));
                                         return Ok(Some(device));
                                     },
                                     Ok(None) => {
@@ -270,48 +302,22 @@ impl BleClientManager {
     }
 
     pub async fn send(&mut self, request: BleOtpRequest) -> Result<BleOtpResponse, AppBleError> {
-        loop {
-            let device = if let Some((last_device, name)) = self.last_device.as_ref() {
-                match last_device.is_connected().await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        tracing::info!("Device[{name}/{}] is disconnected", last_device.address());
-                        self.last_device.take();
-                        continue;
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            "Unable to get the connection state of last known device[{name}/{}]: {e:?}",
-                            last_device.address()
-                        );
-                        if let Err(e) = last_device.disconnect().await {
-                            tracing::error!(
-                                "Disconnect device[{name}/{}] failed: {e:?}",
-                                last_device.address()
-                            );
-                        }
-                        self.last_device.take();
-                        continue;
-                    }
-                }
-                last_device
-            } else {
-                let Some(device) = self.discover_device().await? else {
-                    return Err(AppBleError::Internal {
-                        message: "No available device".to_string(),
-                    });
-                };
-                let name = device.alias().await?;
-                self.last_device = Some((device, name));
-                &self
-                    .last_device
-                    .as_ref()
-                    .expect("Last device should exist")
-                    .0
-            };
+        let Some(device) = self.discover_device().await? else {
+            return Err(AppBleError::Internal {
+                message: "No available device".to_string(),
+            });
+        };
 
-            return send_request(device, &self.config, request, self.read_timeout).await;
+        let name = device.alias().await;
+        let response = send_request(&device, &self.config, request, self.read_timeout).await;
+        if let Err(e) = device.disconnect().await {
+            tracing::warn!(
+                "Disconnect device[{}/{}] failed: {e:?}",
+                name.as_ref().map(String::as_str).unwrap_or("Unknown"),
+                device.address()
+            )
         }
+        response
     }
 }
 
@@ -334,6 +340,7 @@ enum BleServerEvent {
 
 struct BleServerRequestContext {
     current_request_tx: WatchSender<Option<Vec<u8>>>,
+    current_request_id_tx: WatchSender<Uuid>,
     responses: HashMap<Address, Receiver<BleOtpResponse>>,
     writers: HashMap<Address, (CharacteristicWriter, bool)>,
     pending_requests: VecDeque<BleOtpRequestWithSender>,
@@ -342,9 +349,13 @@ struct BleServerRequestContext {
 }
 
 impl BleServerRequestContext {
-    pub fn new(current_request_tx: WatchSender<Option<Vec<u8>>>) -> Self {
+    pub fn new(
+        current_request_tx: WatchSender<Option<Vec<u8>>>,
+        current_request_id_tx: WatchSender<Uuid>,
+    ) -> Self {
         Self {
             current_request_tx,
+            current_request_id_tx,
             responses: Default::default(),
             writers: Default::default(),
             pending_requests: Default::default(),
@@ -362,6 +373,11 @@ impl BleServerRequestContext {
             .send(None)
             .map_err(|_| AppBleError::Internal {
                 message: "Unable to update current request".to_string(),
+            })?;
+        self.current_request_id_tx
+            .send(Uuid::nil())
+            .map_err(|_| AppBleError::Internal {
+                message: "Unable to update current request id".to_string(),
             })?;
         Ok(())
     }
@@ -393,6 +409,7 @@ impl BleServerBackground {
         );
 
         let (current_request_tx, current_request_rx) = watch::channel(Option::<Vec<u8>>::None);
+        let (current_request_id_tx, current_request_id_rx) = watch::channel(Uuid::nil());
         let (mut request_char_control, request_char_control_handle) =
             local::characteristic_control();
         let (mut response_char_control, response_char_control_handle) =
@@ -436,7 +453,7 @@ impl BleServerBackground {
                                         }
                                         if current_request_rx.changed().await.is_err() {
                                             tracing::error!("Unable to wait the change of current request");
-                                            return Ok("{}".as_bytes().to_vec());
+                                            return Ok(0u32.to_be_bytes().to_vec());
                                         }
                                     }
                                 }
@@ -468,8 +485,11 @@ impl BleServerBackground {
                                     let allow = device_whitelist.is_empty()
                                         || device_whitelist.contains(&address);
                                     let ble_server_tx = ble_server_tx.clone();
+                                    let current_request_id_rx = current_request_id_rx.clone();
                                     async move {
-                                        if req.offset > 0 {
+                                        let request_id = current_request_id_rx.borrow();
+                                        let data = request_id.as_bytes();
+                                        if req.offset as usize > data.len() {
                                             return Err(ReqError::InvalidOffset);
                                         }
                                         if allow {
@@ -477,7 +497,7 @@ impl BleServerBackground {
                                             let _ = ble_server_tx
                                                 .send(BleServerEvent::ClientReady(address));
                                         }
-                                        Ok(vec![b'\0'])
+                                        Ok(data[req.offset as usize..].to_vec())
                                     }
                                     .boxed()
                                 }
@@ -514,7 +534,7 @@ impl BleServerBackground {
 
         let _gatt_handle = self.adapter.serve_gatt_application(application).await?;
 
-        let mut context = BleServerRequestContext::new(current_request_tx);
+        let mut context = BleServerRequestContext::new(current_request_tx, current_request_id_tx);
         loop {
             tokio::select! {
                 Some(request_char_event) = request_char_control.next() => {
@@ -606,6 +626,10 @@ impl BleServerBackground {
             if context.sent_devices.is_empty() {
                 // cleanup stale requests only if the first request is sent
                 cleanup_stale_requests(&mut context.pending_requests);
+                // reset context if there is no other request
+                if context.pending_requests.is_empty() {
+                    context.reset()?;
+                }
             }
 
             while let Some(request) = context.pending_requests.pop_front() {
@@ -632,6 +656,12 @@ impl BleServerBackground {
                                     message: "Unable to update current request".to_string(),
                                 }
                             })?;
+                            context
+                                .current_request_id_tx
+                                .send(request.0.request_id)
+                                .map_err(|_| AppBleError::Internal {
+                                    message: "Unable to update current request id".to_string(),
+                                })?;
                         }
                         Err(e) => {
                             tracing::error!(
@@ -1127,9 +1157,9 @@ async fn find_service(
     device: &Device,
     gatt_service_uuid: &Uuid,
 ) -> Result<Option<RemoteService>, AppBleError> {
-    let services = device.services().await?;
-
     tracing::debug!("Searching service: {gatt_service_uuid}");
+
+    let services = device.services().await?;
 
     for service in services {
         let uuid = service.uuid().await?;
@@ -1232,5 +1262,24 @@ async fn send_request(
             }
         }
         Err(e) => Err(e),
+    }
+}
+
+async fn connect_device(device: &Device, name: &str) {
+    loop {
+        let connect_res: Result<(), BluerError> = async {
+            if !device.is_connected().await? {
+                // connect the device in a loop. It's hard to connect to my phone a OnePlus 8T.
+                device.connect().await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = connect_res {
+            tracing::error!("Failed to connect to device[{name}]: {e:?}");
+            time::sleep(Duration::from_millis(500)).await;
+        } else {
+            break;
+        }
     }
 }
