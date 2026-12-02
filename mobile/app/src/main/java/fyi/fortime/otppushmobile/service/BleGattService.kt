@@ -753,6 +753,14 @@ class BleGattService : Service() {
                     BluetoothProfile.STATE_CONNECTED -> {
                         Log.d(LOG_TAG, "Connected to $address")
 
+                        try {
+                            // try using a hidden api to refresh cache to avoid using invalid gatt layout
+                            val refresh = gatt.javaClass.getMethod("refresh")
+                            refresh.isAccessible = true
+                            refresh.invoke(gatt) as Boolean
+                        } catch (e: Exception) {
+                            Log.w(LOG_TAG, "Unable to refresh gatt cache: $e")
+                        }
                         // GATT operations must be performed asynchronously.
                         if (!gatt.discoverServices()) {
                             Log.e(LOG_TAG, "discoverServices() failed to start")
