@@ -1,33 +1,48 @@
-use bluer::adv::Advertisement;
-use bluer::gatt::CharacteristicWriter;
-use bluer::gatt::local::{
-    self, Application, Characteristic, CharacteristicControlEvent, CharacteristicNotify,
-    CharacteristicNotifyMethod, CharacteristicRead, CharacteristicWrite, CharacteristicWriteMethod,
-    Descriptor, DescriptorRead, ReqError, Service as LocalService,
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    io::{self, Cursor},
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant},
 };
-use bluer::gatt::remote::Service as RemoteService;
+
 use bluer::{
     Adapter, AdapterEvent, AdapterProperty, Address, Device, Error as BluerError, Session,
     SessionEvent,
+    adv::Advertisement,
+    gatt::{
+        CharacteristicWriter,
+        local::{
+            self, Application, Characteristic, CharacteristicControlEvent, CharacteristicNotify,
+            CharacteristicNotifyMethod, CharacteristicRead, CharacteristicWrite,
+            CharacteristicWriteMethod, Descriptor, DescriptorRead, ReqError,
+            Service as LocalService,
+        },
+        remote::Service as RemoteService,
+    },
 };
 use chrono::Utc;
-use futures::{FutureExt as _, StreamExt};
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{self, Cursor};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::sync::oneshot::{self, Receiver, Sender};
-use tokio::sync::watch::{self, Sender as WatchSender};
-use tokio::task::JoinHandle;
-use tokio::time;
-use uuid::Uuid;
-
-use crate::ble::config::{BleClientConfig, BleMode, BleServerConfig, Config};
-use crate::ble::error::AppBleError;
-use crate::state::WaiterManager;
 use common::{BleOtpRequest, BleOtpResponse, BleOtpResponseBody, DateTimeUtc};
+use futures::{FutureExt as _, StreamExt};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::{
+        mpsc::{self, UnboundedReceiver, UnboundedSender},
+        oneshot::{self, Receiver, Sender},
+        watch::{self, Sender as WatchSender},
+    },
+    task::JoinHandle,
+    time::{self, MissedTickBehavior},
+};
+use uuid::Uuid;
+use zbus_systemd::{login1::ManagerProxy, zbus::Connection};
+
+use crate::{
+    ble::{
+        config::{BleClientConfig, BleMode, BleServerConfig, Config},
+        error::AppBleError,
+    },
+    state::WaiterManager,
+};
 
 const HEADER_LEN: usize = 4;
 
@@ -336,6 +351,7 @@ enum BleServerEvent {
     Request(BleOtpRequestWithSender),
     ClientReady(Address),
     ResponseReady,
+    HouseKeeping,
 }
 
 struct BleServerRequestContext {
@@ -380,6 +396,12 @@ impl BleServerRequestContext {
                 message: "Unable to update current request id".to_string(),
             })?;
         Ok(())
+    }
+
+    fn remove_device(&mut self, address: &Address) {
+        self.writers.remove(address);
+        self.sent_devices.remove(address);
+        self.responses.remove(address);
     }
 }
 
@@ -534,6 +556,18 @@ impl BleServerBackground {
 
         let _gatt_handle = self.adapter.serve_gatt_application(application).await?;
 
+        tokio::spawn({
+            let ble_server_tx = self.ble_server_tx.clone();
+            async move {
+                let mut interval = time::interval(Duration::from_secs(60));
+                interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                loop {
+                    interval.tick().await;
+                    let _ = ble_server_tx.send(BleServerEvent::HouseKeeping);
+                }
+            }
+        });
+
         let mut context = BleServerRequestContext::new(current_request_tx, current_request_id_tx);
         loop {
             tokio::select! {
@@ -605,8 +639,24 @@ impl BleServerBackground {
                                 writer.1 = true;
                             }
                         }
+                        Some(BleServerEvent::HouseKeeping) => {
+                            tracing::debug!("Start housekeeping");
+
+                            let mut closeds = vec![];
+                            for (address, writer) in &context.writers {
+                                let res = writer.0.is_closed();
+                                if let Ok(false) = res {
+                                    continue;
+                                }
+                                tracing::info!("Device[{address}] disconnected: {res:?}");
+                                closeds.push(*address);
+                            }
+                            for closed in closeds {
+                                context.remove_device(&closed);
+                            }
+                        }
                         None => {
-                            // send the pending requests back
+                            // manager ends this ble server, send the pending requests back
                             while let Some(request) = context.pending_requests.pop_back() {
                                 if self.ble_server_manager_tx.send(BleServerManagerEvent::RecoverRequest(request)).is_err() {
                                     tracing::warn!("Ble server manager background terminated, drop request");
@@ -722,7 +772,7 @@ impl BleServerBackground {
                     }
                 }
                 for closed in closeds {
-                    context.writers.remove(&closed);
+                    context.remove_device(&closed);
                 }
 
                 // try read response
@@ -769,7 +819,7 @@ impl BleServerBackground {
                     };
                 } else {
                     for closed in closeds {
-                        context.responses.remove(&closed);
+                        context.remove_device(&closed);
                     }
                     context.pending_requests.push_front(request);
                     break;
@@ -884,6 +934,7 @@ impl BleServerManagerBackground {
 
         let mut pending_requests = VecDeque::new();
         let mut ble_server = None;
+        let mut active_adapter = None;
         while let Some(event) = self.rx.recv().await {
             match event {
                 BleServerManagerEvent::Request(request) => {
@@ -893,18 +944,23 @@ impl BleServerManagerBackground {
                     pending_requests.push_front(request);
                 }
                 BleServerManagerEvent::AdapterAdded(adapter) => {
-                    tokio::spawn({
-                        let tx = self.tx.clone();
-                        async move {
-                            if let Err(e) = monitor_adapter(&tx, adapter).await {
-                                tracing::error!("Monitor adapter failed: {e:?}");
-                                let _ = tx.send(BleServerManagerEvent::AdapterRemoved);
+                    if active_adapter.is_none() {
+                        active_adapter = Some(adapter.clone());
+                        tokio::spawn({
+                            let tx = self.tx.clone();
+                            async move {
+                                if let Err(e) = monitor_adapter(&tx, adapter).await {
+                                    tracing::error!("Monitor adapter failed: {e:?}");
+                                    let _ = tx.send(BleServerManagerEvent::AdapterRemoved);
+                                }
                             }
-                        }
-                    });
+                        });
+                    }
                 }
                 BleServerManagerEvent::AdapterRemoved => {
-                    tokio::spawn(find_available_adapter(self.tx.clone()));
+                    if active_adapter.take().is_some() {
+                        tokio::spawn(find_available_adapter(self.tx.clone()));
+                    }
                 }
                 BleServerManagerEvent::AdapterPowered(adapter, powered) => {
                     if powered {
@@ -1067,24 +1123,46 @@ async fn monitor_adapter(
     tracing::info!("Monitoring adapter[{name}]");
     let mut events = adapter.events().await?;
 
+    // Used to monitor the sleep signal. Up to linux 7.3.5, if the connection which ends the
+    // advertising is still active during suspend, it will be disconnected, and the advertising
+    // won't be restarted.
+    let conn = Connection::system().await?;
+    let manager = ManagerProxy::new(&conn).await?;
+    let mut sleep_signal_stream = manager.receive_prepare_for_sleep().await?;
+
     send_ble_server_manager_event(
         tx,
         BleServerManagerEvent::AdapterPowered(adapter.clone(), adapter.is_powered().await?),
     )?;
     loop {
-        if let Some(event) = events.next().await {
-            if let AdapterEvent::PropertyChanged(AdapterProperty::Powered(p)) = event {
-                tracing::info!("Adapter[{name}] powered: {p}");
+        tokio::select! {
+            event = events.next() => if let Some(event) = event {
+                if let AdapterEvent::PropertyChanged(AdapterProperty::Powered(p)) = event {
+                    tracing::info!("Adapter[{name}] powered: {p}");
+
+                    send_ble_server_manager_event(
+                        tx,
+                        BleServerManagerEvent::AdapterPowered(adapter.clone(), p),
+                    )?;
+                }
+            } else {
+                tracing::warn!("Adapter[{name}] has been removed");
+                send_ble_server_manager_event(tx, BleServerManagerEvent::AdapterRemoved)?;
+                return Ok(());
+            },
+            signal = sleep_signal_stream.next() => if let Some(signal) = signal {
+                let start = signal.args()?.start;
+                tracing::info!("Prepare for sleep: {start}");
 
                 send_ble_server_manager_event(
                     tx,
-                    BleServerManagerEvent::AdapterPowered(adapter.clone(), p),
+                    BleServerManagerEvent::AdapterPowered(adapter.clone(), !start),
                 )?;
+            } else {
+                tracing::warn!("Prepare for sleep stream ends");
+                send_ble_server_manager_event(tx, BleServerManagerEvent::AdapterRemoved)?;
+                return Ok(());
             }
-        } else {
-            tracing::warn!("Adapter[{name}] has been removed");
-            send_ble_server_manager_event(tx, BleServerManagerEvent::AdapterRemoved)?;
-            return Ok(());
         }
     }
 }

@@ -35,4 +35,5 @@ fcm-service.workspace = true
 spki.workspace = true
 bluer.workspace = true
 futures.workspace = true
+zbus_systemd.workspace = true
 
