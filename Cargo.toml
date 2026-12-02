@@ -10,9 +10,9 @@ resolver = "2"
 version = "0.2.0"
 edition = "2024"
 authors = ["fortime <palfortime@gmail.com>"]
-license = "MIT"
+license-file = "LICENSE"
 repository = "https://github.com/fortime/otp-push-server"
-description = "A server and mobile app for pushing OTP from phone to client."
+keywords = ["otp"]
 
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }
@@ -23,7 +23,6 @@ chrono = { version = "0.4", features = ["serde"] }
 axum = { version = "0.7", features = ["macros"] }
 sea-orm = { version = "1.0", features = ["sqlx-sqlite", "runtime-tokio-rustls", "macros"] }
 common = { path = "./common" }
-migration = { path = "./migration" }
 async-trait = "0.1"
 sea-orm-migration = { version = "1.0", features = ["runtime-tokio-rustls", "sqlx-sqlite"] }
 tower-http = { version = "0.5", features = ["cors", "trace"] }
